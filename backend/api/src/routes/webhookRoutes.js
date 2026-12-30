@@ -6,8 +6,60 @@ import { dlqService } from '../services/webhook/dlqService.js';
 import { processEscrowWebhookEvent } from '../services/webhook/escrowWebhookProcessor.js';
 
 const router = express.Router();
+// ✅ Register express.raw middleware to capture exact raw body buffer for HMAC verification
+router.post('/webhook', express.raw({ type: '*/*' }), async (req, res) => {
+  try {
+    const webhookSecret = process.env.WEBHOOK_SECRET;
+    if (!webhookSecret) {
+      logger.error('[Webhook] WEBHOOK_SECRET not set - rejecting legacy webhook request');
+      return res.status(500).json({ error: 'Webhook secret not configured' });
+    }
 
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+    const signatureHeader = req.headers['x-signature'] || req.headers['x-hub-signature-256'] || '';
+    const rawBodyBuffer = req.body;
+
+    if (!rawBodyBuffer || !Buffer.isBuffer(rawBodyBuffer)) {
+      logger.warn('Webhook received without raw body buffer');
+      return res.status(400).json({ error: 'Invalid request body' });
+    }
+
+    // Compute expected HMAC signature using raw bytes
+    const expectedSignature = crypto
+      .createHmac('sha256', webhookSecret)
+      .update(rawBodyBuffer)
+      .digest('hex');
+
+    const providedSignature = signatureHeader.startsWith('sha256=')
+      ? signatureHeader.replace('sha256=', '')
+      : signatureHeader;
+
+    let isValid = false;
+    try {
+      if (providedSignature.length === expectedSignature.length) {
+        isValid = crypto.timingSafeEqual(
+          Buffer.from(expectedSignature, 'hex'),
+          Buffer.from(providedSignature, 'hex')
+        );
+      }
+    } catch {
+      isValid = false;
+    }
+
+    if (!isValid) {
+      logger.warn({ providedSignature, expectedSignature }, 'Webhook HMAC signature verification failed');
+      return res.status(401).json({ error: 'Invalid signature' });
+    }
+
+    // Parse verified payload safely after HMAC validation
+    const payload = JSON.parse(rawBodyBuffer.toString('utf8'));
+
+    logger.info({ event: payload.event || 'unknown' }, 'Webhook successfully verified and processed');
+    return res.status(200).json({ success: true, received: true });
+  } catch (err) {
+    logger.error({ err }, 'Internal error processing webhook endpoint');
+    return res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
 
 // Replay defense: reject webhooks whose timestamp is outside this window. The
 // nonce is stored for a TTL that is at least as long as this window so a
@@ -49,10 +101,27 @@ async function isNonceReplayed(nonce) {
     }
   }
 
+  if (process.env.NODE_ENV === 'production') {
+    // A per-process Map cannot prevent a captured request from being replayed
+    // against another replica. Production therefore requires the shared store.
+    logger.error('[Webhook] Redis unavailable — refusing production webhook without shared replay protection');
+    throw new Error('Shared webhook replay store unavailable');
+  }
+
   pruneSeenNonces(now);
   if (seenNonces.has(nonce)) return true;
   seenNonces.set(nonce, now + ESCROW_NONCE_TTL_SECONDS * 1000);
   return false;
+}
+
+/**
+ * Build the exact bytes covered by the webhook HMAC. Replay-protection
+ * metadata must be authenticated together with the raw payload so an
+ * attacker cannot replace a captured timestamp or nonce while reusing the
+ * original signature.
+ */
+function buildSigningPayload(timestamp, nonce, rawBody) {
+  return `${timestamp}.${nonce}.${rawBody}`;
 }
 
 /**
@@ -61,7 +130,8 @@ async function isNonceReplayed(nonce) {
  * the X-Webhook-Signature header.
  */
 async function verifyWebhookSignature(req, res, next) {
-  if (!WEBHOOK_SECRET) {
+  const webhookSecret = process.env.WEBHOOK_SECRET;
+  if (!webhookSecret) {
     // Fail closed: never accept unsigned webhook traffic when the shared
     // secret is missing from the environment.
     logger.error('[Webhook] WEBHOOK_SECRET not set — rejecting webhook request');
@@ -79,9 +149,31 @@ async function verifyWebhookSignature(req, res, next) {
     return res.status(500).json({ error: 'Internal Server Error' });
   }
 
+  // The replay-protection headers are part of the authenticated message.
+  // Validate them before calculating the HMAC so the exact values used for
+  // freshness/replay checks are the values covered by the signature.
+  const timestampHeader = req.headers['x-escrow-timestamp'];
+  const nonce = req.headers['x-escrow-nonce'];
+
+  if (!timestampHeader || !nonce) {
+    logger.warn('[Webhook] Missing x-escrow-timestamp or x-escrow-nonce header — rejecting request');
+    return res.status(401).json({ error: 'Missing replay-protection headers' });
+  }
+
+  if (typeof nonce !== 'string' || nonce.length === 0 || nonce.length > 128) {
+    logger.warn('[Webhook] Invalid x-escrow-nonce header — rejecting request');
+    return res.status(401).json({ error: 'Invalid replay-protection headers' });
+  }
+
+  const timestamp = Number(timestampHeader);
+  if (!Number.isFinite(timestamp) || !Number.isInteger(timestamp)) {
+    logger.warn('[Webhook] Invalid x-escrow-timestamp header — rejecting request');
+    return res.status(401).json({ error: 'Invalid x-escrow-timestamp header' });
+  }
+
   const expectedSignature = crypto
-    .createHmac('sha256', WEBHOOK_SECRET)
-    .update(rawBody)
+    .createHmac('sha256', webhookSecret)
+    .update(buildSigningPayload(timestampHeader, nonce, rawBody))
     .digest('hex');
 
   const sigBuf = Buffer.from(signature);
@@ -95,21 +187,6 @@ async function verifyWebhookSignature(req, res, next) {
   if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     logger.warn('[Webhook] Invalid webhook signature — rejecting request');
     return res.status(401).json({ error: 'Invalid webhook signature' });
-  }
-
-  // ---- Replay defense (after authentication) ----
-  const timestampHeader = req.headers['x-escrow-timestamp'];
-  const nonce = req.headers['x-escrow-nonce'];
-
-  if (!timestampHeader || !nonce) {
-    logger.warn('[Webhook] Missing x-escrow-timestamp or x-escrow-nonce header — rejecting request');
-    return res.status(401).json({ error: 'Missing replay-protection headers' });
-  }
-
-  const timestamp = Number(timestampHeader);
-  if (!Number.isFinite(timestamp) || !Number.isInteger(timestamp)) {
-    logger.warn('[Webhook] Invalid x-escrow-timestamp header — rejecting request');
-    return res.status(401).json({ error: 'Invalid x-escrow-timestamp header' });
   }
 
   const nowMs = Date.now();

@@ -1,12 +1,34 @@
+/**
+ * Validation Middleware
+ *
+ * Provides Zod-backed body, params, query, and array validators. Each
+ * validator stores the parsed value on the request and returns a structured
+ * 400 response instead of letting malformed input reach a route handler.
+ */
+
 import logger from './logger.js';
 
+/**
+ * Formats Zod validation issues into a clean, structured array.
+ * Exported for consistent error formatting across handlers and tests.
+ */
 export function formatValidationIssues(error) {
-  return error.issues.map((issue) => ({
-    field: issue.path.length > 0 ? issue.path.join(".") : "body",
-    message: issue.message,
-  }));
+  const issues = Array.isArray(error?.issues)
+    ? error.issues
+    : Array.isArray(error)
+      ? error
+      : [];
+  return issues.map((issue) => {
+    const field =
+      Array.isArray(issue.path) && issue.path.length > 0
+        ? issue.path.join('.')
+        : 'body';
+    return {
+      field,
+      message: issue.message,
+    };
+  });
 }
-
 export function validateArray(schema) {
   return (req, res, next) => {
     if (!Array.isArray(req.body)) {
@@ -37,21 +59,37 @@ export function validateBody(schema) {
       });
     }
 
-    const result = schema.safeParse(req.body);
+    try {
+      const result = schema.safeParse(req.body);
 
-    if (!result.success) {
+      if (!result.success) {
+        logger.warn(
+          { event: 'VALIDATION_ERROR', type: 'body', requestId: req.requestId || req.id, details: formatValidationIssues(result.error) },
+          'Body validation failed',
+        );
+        return res.status(400).json({
+          error: "Validation failed",
+          details: formatValidationIssues(result.error),
+        });
+      }
+
+      req.body = result.data;
+      return next();
+    } catch (err) {
       logger.warn(
-        { event: 'VALIDATION_ERROR', type: 'body', requestId: req.requestId || req.id, details: formatValidationIssues(result.error) },
-        'Body validation failed',
+        {
+          event: 'VALIDATION_ERROR',
+          type: 'body',
+          requestId: req.requestId || req.id,
+          error: err.message,
+        },
+        'Body validation threw',
       );
       return res.status(400).json({
         error: "Validation failed",
-        details: formatValidationIssues(result.error),
+        details: [{ field: "body", message: err.message }],
       });
     }
-
-    req.body = result.data;
-    return next();
   };
 }
 
@@ -64,21 +102,37 @@ export function validateParams(schema) {
       });
     }
 
-    const result = schema.safeParse(req.params);
+    try {
+      const result = schema.safeParse(req.params);
 
-    if (!result.success) {
+      if (!result.success) {
+        logger.warn(
+          { event: 'VALIDATION_ERROR', type: 'params', requestId: req.requestId || req.id, details: formatValidationIssues(result.error) },
+          'Params validation failed',
+        );
+        return res.status(400).json({
+          error: "Validation failed",
+          details: formatValidationIssues(result.error),
+        });
+      }
+
+      req.params = result.data;
+      return next();
+    } catch (err) {
       logger.warn(
-        { event: 'VALIDATION_ERROR', type: 'params', requestId: req.requestId || req.id, details: formatValidationIssues(result.error) },
-        'Params validation failed',
+        {
+          event: 'VALIDATION_ERROR',
+          type: 'params',
+          requestId: req.requestId || req.id,
+          error: err.message,
+        },
+        'Params validation threw',
       );
       return res.status(400).json({
         error: "Validation failed",
-        details: formatValidationIssues(result.error),
+        details: [{ field: "params", message: err.message }],
       });
     }
-
-    req.params = result.data;
-    return next();
   };
 }
 
@@ -126,3 +180,4 @@ export function validateQuery(schema) {
     }
   };
 }
+

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.19;
 
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
@@ -85,6 +85,8 @@ contract AssetToken is ERC20, ERC20Burnable, Ownable, Pausable, ReentrancyGuard 
     event FractionalSale(uint256 indexed assetId, address indexed seller, uint256 amount);
     event TradeOrderCreated(uint256 indexed orderId, uint256 tokenId, address indexed seller);
     event TradeOrderExecuted(uint256 indexed orderId, uint256 tokenId, address indexed buyer);
+    event AssetDeactivated(uint256 indexed assetId);
+    event TradeOrderCancelled(uint256 indexed assetId, uint256 indexed orderIndex, address indexed seller);
     event AssetTraded(uint256 indexed assetId, address indexed from, address indexed to, uint256 amount);
     event ComplianceCheck(address indexed user, bool verified);
     event PayoutAccrued(uint256 indexed assetId, address indexed user, uint256 amount);
@@ -157,6 +159,7 @@ contract AssetToken is ERC20, ERC20Burnable, Ownable, Pausable, ReentrancyGuard 
     function deactivateAsset(uint256 assetId) external onlyOwner {
         require(assetExists[assetId], "Asset not found");
         assets[assetId].isActive = false;
+        emit AssetDeactivated(assetId);
     }
 
     // ============ Fractional Ownership ============
@@ -367,10 +370,13 @@ contract AssetToken is ERC20, ERC20Burnable, Ownable, Pausable, ReentrancyGuard 
         order.buyer = msg.sender;
         order.isActive = false;
 
-        // Transfer payment
+        // Transfer payment to seller (push with fallback to claimable balance)
         {
             (bool paid, ) = payable(order.seller).call{value: totalCost}("");
-            require(paid, "Payment to seller failed");
+            if (!paid) {
+                claimableBalances[order.seller] += totalCost;
+                emit PayoutAccrued(assetId, order.seller, totalCost);
+            }
         }
 
         // Refund excess payment
@@ -386,8 +392,7 @@ contract AssetToken is ERC20, ERC20Burnable, Ownable, Pausable, ReentrancyGuard 
     function cancelTradeOrder(
         uint256 assetId,
         uint256 orderIndex
-    ) external {
-        require(isCompliant[msg.sender], "Seller not compliant");
+    ) external nonReentrant {
         require(assetExists[assetId], "Asset not found");
         require(orderIndex < tradeOrders[assetId].length, "Order not found");
 
@@ -410,6 +415,7 @@ contract AssetToken is ERC20, ERC20Burnable, Ownable, Pausable, ReentrancyGuard 
         _transfer(address(this), order.seller, order.amount);
 
         order.isActive = false;
+        emit TradeOrderCancelled(assetId, orderIndex, order.seller);
     }
 
     // ============ Compliance ============

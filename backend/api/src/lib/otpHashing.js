@@ -1,4 +1,4 @@
-﻿import crypto from 'crypto'
+import crypto from 'crypto'
 
 /**
  * Hash an OTP with scrypt and a per-OTP random salt. The salt is
@@ -33,6 +33,9 @@ export function hashOtp(otp, saltHex) {
  */
 export function verifyOtpHash(otp, otpRecord) {
   if (!otpRecord) return false
+  if (otp === null || otp === undefined || (typeof otp === 'string' && otp.trim() === '')) {
+    return false
+  }
   if (otpRecord.otp_salt) {
     const { hash: submittedHash } = hashOtp(otp, otpRecord.otp_salt)
     const expected = String(otpRecord.otp_hash || '')
@@ -52,6 +55,10 @@ export function verifyOtpHash(otp, otpRecord) {
  */
 export function constantTimeEqualHex(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') {
+    return false
+  }
+  // Buffer.from(hex) silently discards a trailing nibble; require whole bytes.
+  if (!/^(?:[0-9a-fA-F]{2})*$/.test(a) || !/^(?:[0-9a-fA-F]{2})*$/.test(b)) {
     return false
   }
 

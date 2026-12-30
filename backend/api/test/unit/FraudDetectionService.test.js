@@ -1,18 +1,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const { mockFrom, mockRedisGet, mockRedisSetex } = vi.hoisted(() => ({
+const { mockFrom, mockRpc, mockRedisGet, mockRedisSetex } = vi.hoisted(() => ({
   mockFrom: vi.fn(),
+  mockRpc: vi.fn(),
   mockRedisGet: vi.fn(),
   mockRedisSetex: vi.fn(),
 }));
 
 vi.mock('../../src/config/db.js', () => ({
   supabase: { from: mockFrom },
-  supabaseAdmin: { from: mockFrom },
+  supabaseAdmin: { from: mockFrom, rpc: mockRpc },
   redisClient: {
     get: mockRedisGet,
     setex: mockRedisSetex,
   },
+}));
+
+vi.mock('../../src/middleware/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
 describe('FraudDetectionService', () => {
@@ -25,33 +30,22 @@ describe('FraudDetectionService', () => {
   });
 
   describe('getFraudStats', () => {
-    it('returns an object', async () => {
-      // getFraudStats calls supabaseAdmin.from().select().count().order().range()
-      mockFrom.mockImplementation((table) => {
-        const chain = {};
-        chain.select = vi.fn().mockReturnValue(chain);
-        chain.count = vi.fn().mockResolvedValue({ count: 0 });
-        chain.order = vi.fn().mockReturnValue(chain);
-        chain.range = vi.fn().mockResolvedValue({ data: [], error: null });
-        return chain;
-      });
-
+    it('returns the five aggregate fields from the RPC', async () => {
+      const aggregate = { total: 3, highRisk: 1, mediumRisk: 1, lowRisk: 1, avgScore: 0.5 };
+      mockRpc.mockResolvedValue({ data: aggregate, error: null });
       const stats = await FraudDetectionService.getFraudStats();
-      expect(typeof stats).toBe('object');
+      expect(stats).toEqual(aggregate);
+      expect(mockRpc).toHaveBeenCalledExactlyOnceWith('get_fraud_stats_aggregate');
+      expect(mockFrom).not.toHaveBeenCalled();
     });
 
     it('returns zero counts when no fraud records exist', async () => {
-      mockFrom.mockImplementation((table) => {
-        const chain = {};
-        chain.select = vi.fn().mockReturnValue(chain);
-        chain.count = vi.fn().mockResolvedValue({ count: 0 });
-        chain.order = vi.fn().mockReturnValue(chain);
-        chain.range = vi.fn().mockResolvedValue({ data: [], error: null });
-        return chain;
-      });
-
+      const empty = { total: 0, highRisk: 0, mediumRisk: 0, lowRisk: 0, avgScore: 0 };
+      mockRpc.mockResolvedValue({ data: empty, error: null });
       const stats = await FraudDetectionService.getFraudStats();
-      expect(stats.total).toBe(0);
+      expect(stats).toEqual(empty);
+      expect(mockRpc).toHaveBeenCalledExactlyOnceWith('get_fraud_stats_aggregate');
+      expect(mockFrom).not.toHaveBeenCalled();
     });
   });
 
@@ -75,6 +69,37 @@ describe('FraudDetectionService', () => {
       expect(typeof risk).toBe('number');
     });
 
+    it('handles null and undefined amounts gracefully without returning NaN', async () => {
+      const profile = {
+        user_id: 'user-null-amounts',
+        fraud_score: 0.1,
+        risk_level: 'low',
+        events: [],
+        patterns: {
+          typingSpeed: [],
+          locationHistory: [],
+          transactionPatterns: [
+            { amount: null, type: 'pay', timestamp: Date.now() },
+            { amount: undefined, type: 'pay', timestamp: Date.now() },
+            { amount: '100.50', type: 'pay', timestamp: Date.now() },
+            { amount: 50, type: 'pay', timestamp: Date.now() },
+            { amount: 20, type: 'pay', timestamp: Date.now() },
+            { amount: 30, type: 'pay', timestamp: Date.now() },
+            { amount: 40, type: 'pay', timestamp: Date.now() },
+            { amount: 50, type: 'pay', timestamp: Date.now() },
+            { amount: 60, type: 'pay', timestamp: Date.now() },
+            { amount: 70, type: 'pay', timestamp: Date.now() },
+            { amount: 80, type: 'pay', timestamp: Date.now() },
+            { amount: 900, type: 'pay', timestamp: Date.now() },
+          ],
+        },
+      };
+
+      const risk = await FraudDetectionService.calculateBehavioralRisk(profile);
+      expect(typeof risk).toBe('number');
+      expect(Number.isNaN(risk)).toBe(false);
+    });
+
     it('returns high risk when suspicious activity detected', async () => {
       const profile = {
         user_id: 'user-suspicious',
@@ -92,6 +117,7 @@ describe('FraudDetectionService', () => {
 
       const risk = await FraudDetectionService.calculateBehavioralRisk(profile);
       expect(typeof risk).toBe('number');
+      expect(Number.isNaN(risk)).toBe(false);
     });
   });
 

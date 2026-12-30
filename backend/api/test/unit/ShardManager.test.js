@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.hoisted(() => {
   process.env.SHARD_PASSWORD_NORTH = 'mock';
@@ -11,10 +11,12 @@ const { mockPgQuery } = vi.hoisted(() => ({
   mockPgQuery: vi.fn(),
 }));
 
+vi.mock('../../src/middleware/logger.js', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+
 vi.mock('pg', () => ({
   default: {
     Pool: class MockPool {
-      connect = vi.fn();
+      connect = vi.fn(async () => ({ query: ({ text, values }) => this.query(text, values), release: vi.fn() }));
       query = vi.fn();
       end = vi.fn().mockResolvedValue(undefined);
     },
@@ -273,28 +275,82 @@ describe('ShardManager', () => {
   });
 
   describe('executeCrossShardQuery', () => {
-    it('executes the query across all initialized shards', async () => {
+    it('executes the query across all initialized shards and returns healthy breakdown', async () => {
       for (const [, shard] of ShardManager.shards) {
         shard.pool.query.mockResolvedValue({
           rows: [{ result: 1 }],
         });
       }
 
-      const results = await ShardManager.executeCrossShardQuery({
+      const response = await ShardManager.executeCrossShardQuery({
         query: 'SELECT 1',
         params: [],
       });
 
-      expect(results).toHaveLength(4);
-
-      expect(results.map((result) => result.shard)).toEqual([
+      expect(response.results).toHaveLength(4);
+      expect(response.failed).toEqual([]);
+      expect(response.healthy).toEqual([
         'north',
         'south',
         'east',
         'west',
       ]);
+      expect(response.unhealthy).toEqual([]);
+      expect(response.partial).toBe(false);
+      expect(response.errors).toEqual({});
+      expect(response.results.map((result) => result.shard)).toEqual([
+        'north',
+        'south',
+        'east',
+        'west',
+      ]);
+      expect(response.results[0].data).toEqual([{ result: 1 }]);
+    });
 
-      expect(results[0].data).toEqual([{ result: 1 }]);
+    it('captures failed shards and returns partial: true when a shard query rejects', async () => {
+      for (const [name, shard] of ShardManager.shards) {
+        if (name === 'east') {
+          shard.pool.query.mockRejectedValue(new Error('East shard connection timeout'));
+        } else {
+          shard.pool.query.mockResolvedValue({
+            rows: [{ result: 1 }],
+          });
+        }
+      }
+
+      const response = await ShardManager.executeCrossShardQuery({
+        query: 'SELECT 1',
+        params: [],
+      });
+
+      expect(response.results).toHaveLength(3);
+      expect(response.failed).toEqual(['east']);
+      expect(response.healthy).toEqual(['north', 'south', 'west']);
+      expect(response.unhealthy).toEqual(['east']);
+      expect(response.partial).toBe(true);
+      expect(response.errors.east).toBe('East shard connection timeout');
+    });
+
+    it('captures uninitialized shard pools in failed list', async () => {
+      ShardManager.shards.get('west').pool = null;
+
+      for (const [name, shard] of ShardManager.shards) {
+        if (shard.pool) {
+          shard.pool.query.mockResolvedValue({
+            rows: [{ result: 1 }],
+          });
+        }
+      }
+
+      const response = await ShardManager.executeCrossShardQuery({
+        query: 'SELECT 1',
+        params: [],
+      });
+
+      expect(response.results).toHaveLength(3);
+      expect(response.failed).toEqual(['west']);
+      expect(response.partial).toBe(true);
+      expect(response.errors.west).toBe('Shard connection pool uninitialized');
     });
   });
 
@@ -348,6 +404,92 @@ describe('ShardManager', () => {
       for (const [, shard] of ShardManager.shards) {
         expect(shard.pool.end).toHaveBeenCalledTimes(1);
       }
+    });
+  });
+  describe('initializeShards password fallbacks & sharding configuration', () => {
+    let originalEnv;
+
+    beforeEach(() => {
+      originalEnv = { ...process.env };
+    });
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it('uses SHARD_PASSWORD alone to provide credentials for all four zones', async () => {
+      delete process.env.SHARD_PASSWORD_NORTH;
+      delete process.env.SHARD_PASSWORD_SOUTH;
+      delete process.env.SHARD_PASSWORD_EAST;
+      delete process.env.SHARD_PASSWORD_WEST;
+      process.env.SHARD_PASSWORD = 'shared-secret';
+      process.env.SHARDING_ENABLED = 'true';
+
+      vi.resetModules();
+      const ShardManagerModule = (
+        await import('../../src/services/sharding/ShardManager.js')
+      ).default;
+
+      expect(ShardManagerModule.shards.get('north').password).toBe('shared-secret');
+      expect(ShardManagerModule.shards.get('south').password).toBe('shared-secret');
+      expect(ShardManagerModule.shards.get('east').password).toBe('shared-secret');
+      expect(ShardManagerModule.shards.get('west').password).toBe('shared-secret');
+    });
+
+    it('overrides SHARD_PASSWORD with zone-specific SHARD_PASSWORD_<ZONE>', async () => {
+      process.env.SHARD_PASSWORD = 'shared-secret';
+      process.env.SHARD_PASSWORD_NORTH = 'north-override';
+      delete process.env.SHARD_PASSWORD_SOUTH;
+      delete process.env.SHARD_PASSWORD_EAST;
+      delete process.env.SHARD_PASSWORD_WEST;
+      process.env.SHARDING_ENABLED = 'true';
+
+      vi.resetModules();
+      const ShardManagerModule = (
+        await import('../../src/services/sharding/ShardManager.js')
+      ).default;
+
+      expect(ShardManagerModule.shards.get('north').password).toBe('north-override');
+      expect(ShardManagerModule.shards.get('south').password).toBe('shared-secret');
+      expect(ShardManagerModule.shards.get('east').password).toBe('shared-secret');
+      expect(ShardManagerModule.shards.get('west').password).toBe('shared-secret');
+    });
+
+    it('does not throw and logs warning when SHARDING_ENABLED is disabled and shard credentials are missing', async () => {
+      delete process.env.SHARD_PASSWORD;
+      delete process.env.SHARD_PASSWORD_NORTH;
+      delete process.env.SHARD_PASSWORD_SOUTH;
+      delete process.env.SHARD_PASSWORD_EAST;
+      delete process.env.SHARD_PASSWORD_WEST;
+      delete process.env.SHARDING_ENABLED;
+
+      vi.resetModules();
+      const logger = (await import('../../src/middleware/logger.js')).default;
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      await expect(
+        import('../../src/services/sharding/ShardManager.js')
+      ).resolves.toBeDefined();
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('missing shard password env vars: SHARD_PASSWORD_NORTH, SHARD_PASSWORD_SOUTH, SHARD_PASSWORD_EAST, SHARD_PASSWORD_WEST')
+      );
+      warnSpy.mockRestore();
+    });
+
+    it('throws and reports missing variables when SHARDING_ENABLED=true and required credentials are missing', async () => {
+      delete process.env.SHARD_PASSWORD;
+      delete process.env.SHARD_PASSWORD_NORTH;
+      delete process.env.SHARD_PASSWORD_SOUTH;
+      delete process.env.SHARD_PASSWORD_EAST;
+      delete process.env.SHARD_PASSWORD_WEST;
+      process.env.SHARDING_ENABLED = 'true';
+
+      vi.resetModules();
+      await expect(
+        import('../../src/services/sharding/ShardManager.js')
+      ).rejects.toThrow(
+        'Missing required shard password env vars: SHARD_PASSWORD_NORTH, SHARD_PASSWORD_SOUTH, SHARD_PASSWORD_EAST, SHARD_PASSWORD_WEST'
+      );
     });
   });
 });

@@ -8,12 +8,23 @@ async function assertRejectsWith(promise, message) {
 describe("zkEVMBridge", function () {
   async function deployBridge() {
     const [owner, user, attacker] = await ethers.getSigners();
+
+    // MockZkEVM binds to the bridge in its constructor while the bridge needs
+    // the MockZkEVM address, so predict the bridge address from the deployer
+    // nonce before deploying either contract.
+    const deployerNonce = await ethers.provider.getTransactionCount(owner.address);
+    const predictedBridge = ethers.getCreateAddress({
+      from: owner.address,
+      nonce: deployerNonce + 1,
+    });
+
     const MockZkEVM = await ethers.getContractFactory("MockZkEVM");
-    const zkEVM = await MockZkEVM.deploy();
+    const zkEVM = await MockZkEVM.deploy(predictedBridge);
     await zkEVM.waitForDeployment();
     const Bridge = await ethers.getContractFactory("zkEVMBridge");
     const bridge = await Bridge.deploy(await zkEVM.getAddress());
     await bridge.waitForDeployment();
+    assert.equal(await bridge.getAddress(), predictedBridge);
     return { bridge, zkEVM, owner, user, attacker };
   }
 
@@ -27,7 +38,7 @@ describe("zkEVMBridge", function () {
   });
 
   it("rejects withdrawals larger than the caller's deposited amount", async function () {
-    const { bridge, zkEVM, user } = await deployBridge();
+    const { bridge, user } = await deployBridge();
     await bridge.connect(user).depositToL2({ value: ethers.parseEther("1") });
     const proof = ethers.randomBytes(65);
     await assertRejectsWith(
@@ -37,7 +48,7 @@ describe("zkEVMBridge", function () {
   });
 
   it("rejects a zero-amount withdrawal", async function () {
-    const { bridge, zkEVM, user } = await deployBridge();
+    const { bridge, user } = await deployBridge();
     await bridge.connect(user).depositToL2({ value: ethers.parseEther("1") });
     await assertRejectsWith(
       bridge.connect(user).withdrawFromL2(0, ethers.randomBytes(65)),
@@ -54,18 +65,44 @@ describe("zkEVMBridge", function () {
     );
   });
 
+  it("preserves the original user address in the L2 balance", async function () {
+    const { bridge, zkEVM, user } = await deployBridge();
+    const fee = await bridge.bridgeFee();
+    const amount = ethers.parseEther("1");
+
+    await bridge.connect(user).depositToL2({ value: amount });
+
+    assert.equal(
+      await bridge.depositedAmount(user.address),
+      amount - fee
+    );
+    assert.equal(
+      await zkEVM.getBalance(user.address),
+      amount - fee
+    );
+    assert.equal(
+      await zkEVM.getBalance(await bridge.getAddress()),
+      0n,
+      "the bridge itself should not receive the user's L2 balance"
+    );
+  });
+
   it("credits and debits the per-user deposited amount", async function () {
-    const { bridge, user } = await deployBridge();
+    const { bridge, zkEVM, user } = await deployBridge();
     const fee = await bridge.bridgeFee();
     await bridge.connect(user).depositToL2({ value: ethers.parseEther("1") });
-    assert.equal(
-      await bridge.depositedAmount(user.address),
-      ethers.parseEther("1") - fee
+
+    await bridge.connect(user).withdrawFromL2(
+      ethers.parseEther("0.3"),
+      ethers.randomBytes(65)
     );
 
-    await bridge.connect(user).withdrawFromL2(ethers.parseEther("0.3"), ethers.randomBytes(65));
     assert.equal(
       await bridge.depositedAmount(user.address),
+      ethers.parseEther("1") - fee - ethers.parseEther("0.3")
+    );
+    assert.equal(
+      await zkEVM.getBalance(user.address),
       ethers.parseEther("1") - fee - ethers.parseEther("0.3")
     );
   });

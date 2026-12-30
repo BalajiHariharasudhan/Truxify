@@ -5,6 +5,7 @@ const loggerWarnMock = vi.fn();
 const redisSetMock = vi.fn();
 const redisDelMock = vi.fn();
 const redisExpireMock = vi.fn();
+const redisEvalMock = vi.fn();
 
 vi.mock('node-cron', () => ({
   default: {
@@ -52,6 +53,7 @@ vi.mock('../../src/config/db.js', () => ({
     set: redisSetMock,
     del: redisDelMock,
     expire: redisExpireMock,
+    eval: redisEvalMock,
   },
 }));
 
@@ -74,9 +76,10 @@ describe('staleOrderWorker TOCTOU guard (issue #5741)', () => {
   beforeEach(async () => {
     sendPushNotificationMock.mockReset();
     loggerWarnMock.mockClear();
-    redisSetMock.mockReset().mockResolvedValue(true);
+    redisSetMock.mockReset().mockResolvedValue('OK');
     redisDelMock.mockReset().mockResolvedValue(true);
     redisExpireMock.mockReset().mockResolvedValue(true);
+    redisEvalMock.mockReset().mockResolvedValue(1);
     vi.resetModules();
     orderRepository = {
       findStalePendingOrders: vi.fn(),
@@ -178,6 +181,23 @@ describe('staleOrderWorker TOCTOU guard (issue #5741)', () => {
 
     await reconcileStaleOrders(orderRepository);
 
+    expect(orderRepository.updateLoadOffer).not.toHaveBeenCalled();
+    expect(sendPushNotificationMock).not.toHaveBeenCalled();
+  });
+
+  it('safely handles null entries in stale orders candidate list', async () => {
+    orderRepository.findStalePendingOrders.mockResolvedValue({ data: [null, undefined, { id: null }, staleCandidate()], error: null });
+    orderRepository.cancelStaleOrder.mockResolvedValue({ data: [cancelledRow()], error: null });
+
+    await expect(reconcileStaleOrders(orderRepository)).resolves.not.toThrow();
+    expect(orderRepository.cancelStaleOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('safely handles null element in cancelled RPC response without TypeError', async () => {
+    orderRepository.findStalePendingOrders.mockResolvedValue({ data: [staleCandidate()], error: null });
+    orderRepository.cancelStaleOrder.mockResolvedValue({ data: [null], error: null });
+
+    await expect(reconcileStaleOrders(orderRepository)).resolves.not.toThrow();
     expect(orderRepository.updateLoadOffer).not.toHaveBeenCalled();
     expect(sendPushNotificationMock).not.toHaveBeenCalled();
   });

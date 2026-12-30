@@ -4,33 +4,61 @@ from tensorflow import keras
 import redis
 import json
 import logging
-from typing import Dict, Any
-from cryptography.fernet import Fernet
+from typing import Dict, Any, Optional, List
+from cryptography.fernet import Fernet, MultiFernet, InvalidToken
 import os
 import time
+from threading import RLock
+from .subscription_owner import SubscriptionOwner
+
+from .client_round_protocol import MAX_MODEL_ENVELOPE_BYTES, admit_round_model, round_owned
+from .local_training_transition import fit_candidate
 
 logger = logging.getLogger(__name__)
+
+
+def is_valid_fernet_key(key: Any) -> bool:
+    """Validate whether key is a valid 32-byte url-safe base64-encoded Fernet key."""
+    if not key or not isinstance(key, (bytes, str)):
+        return False
+    try:
+        Fernet(key)
+        return True
+    except Exception:
+        return False
+
 
 class FederatedClient:
     """Federated Learning Client for Driver Device"""
     
-    def __init__(self, client_id: str, redis_url: str = "redis://localhost:6379"):
+    def __init__(self, client_id: str, redis_url: Any = "redis://localhost:6379"):
+        self._round_lock = RLock()
+        self._accepted_round = None
+        self._round_model = None
+        self._trained_round = None
+        self._published_round = None
+        self._training_result = None
         self.client_id = client_id
-        self.redis = redis.Redis.from_url(redis_url)
+        if isinstance(redis_url, str):
+            self.redis = redis.Redis.from_url(redis_url)
+        else:
+            self.redis = redis_url
         self.model = self._create_model()
         self.local_data = None
         self.encryption_key = None
+        self.historical_keys: List[bytes] = []
         self.cipher = None
         self.training_round = 0
-        
+        self._subscription = SubscriptionOwner()
+
         # Register client
         self._register_client()
-        
+
         # Subscribe to updates
         self._subscribe_updates()
-        
+
         logger.info(f"✅ Federated Client {client_id} initialized")
-    
+
     def _create_model(self):
         """Create local model"""
         model = keras.Sequential([
@@ -46,76 +74,192 @@ class FederatedClient:
             loss='binary_crossentropy',
             metrics=['accuracy']
         )
+        # Register native Adam moments before any accepted round can train.
+        model.optimizer.build(model.trainable_variables)
         return model
-    
+
     def _register_client(self):
-        """Register client with server"""
-        self.redis.sadd('federated:clients', self.client_id)
-        
-        self.encryption_key = self.redis.get('federated:encryption_key')
-        if not self.encryption_key:
-            logger.warning('No server encryption key found in Redis; federated weight exchange will fail')
+        """Register client with server, refresh registration TTL, and load encryption key."""
+        try:
+            self.redis.sadd('federated:clients', self.client_id)
+            self.redis.setex(f'federated:client:{self.client_id}:ttl', 86400, 'active')
+
+            self.refresh_encryption_key()
+        except Exception as e:
+            logger.warning(f"Failed to register client {self.client_id} with Redis: {e}")
+
+    def refresh_encryption_key(self) -> bool:
+        """Fetch the latest active encryption key and historical keys from Redis and initialize cipher.
+
+        Returns True if a valid key was retrieved and cipher configured, False otherwise.
+        """
+        try:
+            raw_key = self.redis.get('federated:encryption_key')
+            if not raw_key:
+                logger.warning(f"No server encryption key found in Redis for client {self.client_id}")
+                return False
+
+            key_bytes = raw_key.encode('utf-8') if isinstance(raw_key, str) else raw_key
+            if not is_valid_fernet_key(key_bytes):
+                logger.warning(f"Malformed encryption key found in Redis for client {self.client_id}")
+                return False
+
+            # Archive previous active key if rotating
+            if self.encryption_key and self.encryption_key != key_bytes and self.encryption_key not in self.historical_keys:
+                self.historical_keys.insert(0, self.encryption_key)
+
+            self.encryption_key = key_bytes
+            self._load_historical_keys()
+            self._build_cipher()
+            logger.debug(f"🔑 Client {self.client_id} updated encryption cipher from Redis")
+            return True
+        except Exception as e:
+            logger.warning(f"Error refreshing encryption key for client {self.client_id}: {e}")
+            return False
+
+    def _load_historical_keys(self):
+        """Load historical encryption keys from Redis."""
+        try:
+            members = self.redis.smembers('federated:keys:history')
+            if members:
+                for m in members:
+                    m_bytes = m.encode('utf-8') if isinstance(m, str) else m
+                    if is_valid_fernet_key(m_bytes) and m_bytes != self.encryption_key:
+                        if m_bytes not in self.historical_keys:
+                            self.historical_keys.append(m_bytes)
+        except Exception as e:
+            logger.warning(f"Failed to load historical keys from Redis for client {self.client_id}: {e}")
+
+    def _build_cipher(self):
+        """Build MultiFernet cipher using active key as primary and historical keys for decryption fallback."""
+        if not self.encryption_key or not is_valid_fernet_key(self.encryption_key):
+            self.cipher = None
             return
-        self.cipher = Fernet(self.encryption_key)
-    
+        fernets = [Fernet(self.encryption_key)] + [
+            Fernet(k) for k in self.historical_keys if is_valid_fernet_key(k)
+        ]
+        self.cipher = MultiFernet(fernets)
+
+    @property
+    def pubsub(self):
+        return self._subscription.pubsub
+
+    @property
+    def _sub_thread(self):
+        return self._subscription.thread
+
     def _subscribe_updates(self):
-        """Subscribe to server updates"""
-        pubsub = self.redis.pubsub()
-        pubsub.subscribe('federated:updates')
-        
-        # Process updates in background
-        # In production, use threading
-        pass
-    
+        """Idempotently start one native listener; refuse draining overlap."""
+        def _handler(msg):
+            if msg and msg.get('type') == 'message':
+                try:
+                    raw = msg.get('data')
+                    if isinstance(raw, bytes):
+                        raw = raw.decode('utf-8')
+                    data = json.loads(raw)
+                    if data.get('type') == 'weights_available' and data.get('client_id') == self.client_id:
+                        self.receive_weights()
+                except Exception as exc:
+                    logger.error(f"Error handling client update notice: {exc}")
+
+        try:
+            return self._subscription.start(self.redis, 'federated:updates', _handler)
+        except Exception as exc:
+            logger.warning(f"Could not start federated subscription: {exc}")
+            return False
+
+    def stop_subscription(self, timeout=1.0):
+        """Retire admission; return True only when the native worker drained."""
+        return self._subscription.stop(timeout)
+
+    @round_owned
     def receive_weights(self):
-        """Receive model weights from server"""
-        encrypted = self.redis.get(f'federated:weights:{self.client_id}')
-        if encrypted:
-            # Decrypt
-            decrypted = self.cipher.decrypt(encrypted)
-            weights = json.loads(decrypted)
-            
-            # Convert to numpy
-            weights_np = [np.array(w) for w in weights]
-            
-            # Update local model
+        """Receive model weights from server and synchronize active round"""
+        try:
+            encrypted = self.redis.get(f'federated:weights:{self.client_id}')
+            if not encrypted:
+                return False
+            if not isinstance(encrypted, bytes) or len(encrypted) > MAX_MODEL_ENVELOPE_BYTES:
+                return False
+
+            if not self.cipher:
+                if not self.refresh_encryption_key() or not self.cipher:
+                    logger.warning(f"Cannot decrypt weights for client {self.client_id}: encryption cipher unavailable")
+                    return False
+
+            decrypted = None
+            try:
+                decrypted = self.cipher.decrypt(encrypted)
+            except InvalidToken:
+                logger.warning(f"InvalidToken decrypting weights for client {self.client_id}; attempting key refresh")
+                if self.refresh_encryption_key() and self.cipher:
+                    try:
+                        decrypted = self.cipher.decrypt(encrypted)
+                    except InvalidToken:
+                        logger.error(f"Failed to decrypt weights after key refresh for client {self.client_id}: InvalidToken")
+                        return False
+                else:
+                    logger.error(f"Failed to refresh key following InvalidToken for client {self.client_id}")
+                    return False
+
+            payload = json.loads(decrypted)
+
+            round_id, weights_np = admit_round_model(
+                payload, self.model.get_weights(),
+                self.redis.get('federated:round') if isinstance(payload, list) else None,
+            )
+            if self._accepted_round is not None:
+                if round_id < self._accepted_round:
+                    return False
+                if round_id == self._accepted_round:
+                    # Duplicate notices must not replace a trained local model.
+                    return all(np.array_equal(a, b) for a, b in zip(weights_np, self._round_model))
+
             self.model.set_weights(weights_np)
-            
+            self.training_round = round_id
+            self._accepted_round = round_id
+            self._round_model = [w.copy() for w in weights_np]
+            self._trained_round = None
+            self._published_round = None
+            self._training_result = None
+
             logger.info(f"📥 Received weights for round {self.training_round}")
             return True
-        
+        except Exception as e:
+            logger.warning(f"Failed to receive weights for client {self.client_id}: {e}")
+
         return False
     
+    @round_owned
     def train_local(self, data: np.ndarray, labels: np.ndarray, epochs: int = 5):
         """Train local model on driver data"""
         try:
-            self.local_data = (data, labels)
-            
-            # Train locally
-            history = self.model.fit(
-                data, labels,
-                epochs=epochs,
-                batch_size=32,
-                verbose=0
-            )
-            
-            logger.info(f"📊 Local training completed: loss={history.history['loss'][-1]:.4f}")
-            
-            return {
-                'success': True,
-                'loss': history.history['loss'][-1],
-                'accuracy': history.history['accuracy'][-1]
-            }
+            if self._accepted_round is None or self.training_round != self._accepted_round:
+                return {'success': False, 'error': 'No accepted server model round'}
+            if self._trained_round == self.training_round:
+                return dict(self._training_result, duplicate=True)
+            metrics, owned = fit_candidate(self.model, data, labels, epochs)
+            self.local_data = owned
+            self._training_result = {'success': True, **metrics}
+            self._trained_round = self.training_round
+            return dict(self._training_result)
             
         except Exception as e:
             logger.error(f"Local training failed: {e}")
             return {'success': False, 'error': str(e)}
     
+    @round_owned
     def send_update(self):
         """Send model update to server"""
         try:
+            if self._accepted_round is None or self._trained_round != self.training_round:
+                return {'success': False, 'error': 'No trained accepted round to publish'}
+            if self._published_round == self.training_round:
+                return {'success': True, 'duplicate': True}
             # Get local model weights
             weights = self.model.get_weights()
+            if any(not np.isfinite(w).all() for w in weights):
+                return {'success': False, 'error': 'Trained model is not finite'}
             weights_serialized = [w.tolist() for w in weights]
 
             # Envelope carries the round this update was computed against so the
@@ -124,7 +268,12 @@ class FederatedClient:
                 'round': self.training_round,
                 'weights': weights_serialized,
             }
-            weights_json = json.dumps(payload)
+            weights_json = json.dumps(payload, allow_nan=False)
+
+            if not self.cipher:
+                if not self.refresh_encryption_key() or not self.cipher:
+                    logger.error(f"Failed to send update for client {self.client_id}: cipher not initialized")
+                    return {'success': False, 'error': 'Encryption cipher unavailable'}
 
             # Encrypt
             encrypted = self.cipher.encrypt(weights_json.encode())
@@ -146,6 +295,7 @@ class FederatedClient:
                 })
             )
             
+            self._published_round = self.training_round
             logger.info(f"📤 Sent update to server")
             return {'success': True}
             
@@ -153,25 +303,26 @@ class FederatedClient:
             logger.error(f"Failed to send update: {e}")
             return {'success': False, 'error': str(e)}
     
+    @round_owned
     def participate_in_round(self, data: np.ndarray, labels: np.ndarray, epochs: int = 5):
         """Full participation in federated learning round"""
         try:
             # Receive global weights
-            self.receive_weights()
-            
+            if not self.receive_weights():
+                return {'success': False, 'error': 'No valid server model received'}
+
             # Train locally
             training_result = self.train_local(data, labels, epochs)
             
             if training_result['success']:
                 # Send update
                 update_result = self.send_update()
-                self.training_round += 1
-                
+                participated_round = self.training_round
                 return {
-                    'success': True,
+                    'success': bool(update_result.get('success')),
                     'training': training_result,
                     'update': update_result,
-                    'round': self.training_round
+                    'round': participated_round
                 }
             else:
                 return training_result
@@ -183,9 +334,9 @@ class FederatedClient:
     def simulate_driver_behavior(self, num_samples: int = 100):
         """Simulate driver behavior data"""
         # Features: speed, acceleration, braking, cornering, etc.
-        np.random.seed(int(time.time()) % 1000 + hash(self.client_id) % 1000)
+        rng = np.random.RandomState(int(time.time()) % 1000 + hash(self.client_id) % 1000)
         
-        data = np.random.randn(num_samples, 10)
+        data = rng.randn(num_samples, 10)
         
         # Labels: risky (1) or safe (0)
         # Safe drivers: 0, Risky drivers: 1

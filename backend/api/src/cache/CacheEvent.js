@@ -15,7 +15,6 @@
 
 import crypto from "crypto";
 import logger from "../middleware/logger.js";
-
 export const CacheEventType = Object.freeze({
   INVALIDATE_KEY: "INVALIDATE_KEY",
   INVALIDATE_PATTERN: "INVALIDATE_PATTERN",
@@ -38,6 +37,7 @@ const VALID_EVENT_TYPES = new Set(Object.values(CacheEventType));
  * @param {string} [opts.subKey] — sub-entity key
  * @param {string} [opts.originInstanceId] — ID of the instance that originated the event
  * @param {number} [opts.timestamp] — event creation time (auto-set if omitted)
+ * @param {object} [opts.metadata] — optional caller metadata, carried through untouched
  * @returns {object} serialized event ready for JSON.stringify
  */
 export function createCacheEvent(type, opts = {}) {
@@ -88,6 +88,7 @@ export function createCacheEvent(type, opts = {}) {
     subKey: opts.subKey ?? null,
     originInstanceId: opts.originInstanceId ?? null,
     timestamp: opts.timestamp ?? Date.now(),
+    metadata: opts.metadata ?? null,
   };
 }
 
@@ -132,3 +133,4 @@ export function deserializeCacheEvent(json) {
     return null;
   }
 }
+
