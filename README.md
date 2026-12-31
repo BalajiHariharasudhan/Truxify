@@ -14,7 +14,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-00897B?style=flat-square)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-Welcome-brightgreen?style=flat-square)](CONTRIBUTING.md)
 
-[Overview](#-overview) · [Community](#-community--discussion) · [The Problem](#-the-problem) · [The Solution](#-the-solution) · [Architecture](#-architecture) · [ML Layer](#-ml-layer) · [Blockchain](#-blockchain-layer) · [Getting Started](#-getting-started) · [Testing](#-testing) · [Roadmap](#-roadmap) · [Contributing](#-contributing)
+[Overview](#-overview) · [Community](#-community--discussion) · [The Problem](#-the-problem) · [The Solution](#-the-solution) · [Architecture](#-architecture) · [ML Layer](#-ml-layer) · [Blockchain](#-blockchain-layer) · [Getting Started](#-getting-started) · [Testing](#-testing) · [Roadmap](#-roadmap) · [Contributing](#-contributing) · [Mobile Applications](#-mobile-applications) · [Contributors](#-contributors) · [License](#-license)
 
 ---
 
